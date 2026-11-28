@@ -29,6 +29,7 @@ CATEGORY_NAMES: dict[Category, str] = {
     Category.TAXI: "Такси",
     Category.SUBSCRIPTIONS: "Подписки на сервисы",
     Category.PHARMACY: "Аптека",
+    Category.TRAVEL: "Путешествия",
 }
 
 MONTHS: tuple[str, ...] = (

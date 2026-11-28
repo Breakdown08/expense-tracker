@@ -22,7 +22,10 @@
 {"messages": ["средство для посуды и губки 70к"], "expected": [{"amount": 70000, "category": "household"}]}
 {"messages": ["аптека 84к"], "expected": [{"amount": 84000, "category": "pharmacy"}]}
 {"messages": ["кроссовки 900к"], "expected": []}
-{"messages": ["билеты в Хошимин 2 млн"], "expected": []}
+{"messages": ["билеты в Хошимин 2 млн"], "expected": [{"amount": 2000000, "category": "travel"}]}
+{"messages": ["поезд в Ханой 850к"], "expected": [{"amount": 850000, "category": "travel"}]}
+{"messages": ["автобус в Далат 300к"], "expected": [{"amount": 300000, "category": "travel"}]}
+{"messages": ["продление визы 2.5 млн"], "expected": [{"amount": 2500000, "category": "travel"}]}
 {"messages": ["штраф 500к"], "expected": []}
 {"messages": ["кофе 2.5$"], "expected": [{"amount": 2.5, "currency": "USD", "category": "coffee"}]}
 {"messages": ["подписка на Claude 20 долларов"], "expected": [{"amount": 20, "currency": "USD", "category": "subscriptions"}]}

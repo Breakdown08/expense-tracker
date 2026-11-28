@@ -23,6 +23,7 @@ class Category(StrEnum):
     TAXI = "taxi"
     SUBSCRIPTIONS = "subscriptions"  # streaming, apps
     PHARMACY = "pharmacy"
+    TRAVEL = "travel"  # intercity tickets and trip costs, documents for travel or moving
 
 
 class NewExpense(BaseModel):

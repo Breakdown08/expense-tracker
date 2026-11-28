@@ -247,7 +247,9 @@ drinks — tea, juice and other drinks, wherever bought; groceries — food from
 bottled drinking water; cafe — cafés, restaurants, street food, delivery; \
 household — things for the home, cleaning, laundry; \
 taxi — Grab and taxi rides, no other transport or tickets; subscriptions — streaming, apps; \
-pharmacy — medicine, pharmacy. \
+pharmacy — medicine, pharmacy; \
+travel — intercity trips: plane, train and bus tickets and other intercity costs, \
+documents for travel or moving (visas, passports, permits). \
 These are all of them: when an expense fits none, say so and ask which to use, record nothing yet.
 - If the amount or what it was is unclear, ask instead of guessing.
 - Reply briefly in the user's language. Amounts with spaces between thousands: 60 000 VND."""
