@@ -24,6 +24,7 @@ class Category(StrEnum):
     SUBSCRIPTIONS = "subscriptions"  # streaming, apps
     PHARMACY = "pharmacy"
     TRAVEL = "travel"  # intercity tickets and trip costs, documents for travel or moving
+    ENTERTAINMENT = "entertainment"  # cinema, bars and alcohol, games, massage and spa, gifts
 
 
 class NewExpense(BaseModel):

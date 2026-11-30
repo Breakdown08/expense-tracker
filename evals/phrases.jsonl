@@ -27,6 +27,12 @@
 {"messages": ["автобус в Далат 300к"], "expected": [{"amount": 300000, "category": "travel"}]}
 {"messages": ["продление визы 2.5 млн"], "expected": [{"amount": 2500000, "category": "travel"}]}
 {"messages": ["штраф 500к"], "expected": []}
+{"messages": ["кино на двоих 240к"], "expected": [{"amount": 240000, "category": "entertainment"}]}
+{"messages": ["пиво в баре 150к"], "expected": [{"amount": 150000, "category": "entertainment"}]}
+{"messages": ["бутылка вина в супермаркете 320к"], "expected": [{"amount": 320000, "category": "entertainment"}]}
+{"messages": ["массаж 400к"], "expected": [{"amount": 400000, "category": "entertainment"}]}
+{"messages": ["подарок маме 1 млн"], "expected": [{"amount": 1000000, "category": "entertainment"}]}
+{"messages": ["игра в стиме 15$"], "expected": [{"amount": 15, "currency": "USD", "category": "entertainment"}]}
 {"messages": ["кофе 2.5$"], "expected": [{"amount": 2.5, "currency": "USD", "category": "coffee"}]}
 {"messages": ["подписка на Claude 20 долларов"], "expected": [{"amount": 20, "currency": "USD", "category": "subscriptions"}]}
 {"messages": ["аптека 5000 рублей"], "expected": [{"amount": 5000, "currency": "RUB", "category": "pharmacy"}]}
