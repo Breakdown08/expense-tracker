@@ -11,6 +11,10 @@ COPY README.md ./
 COPY src ./src
 RUN uv sync --locked
 
-RUN useradd --system --no-create-home tracker
+# matplotlib wants a writable config dir for its font cache; the user has no home.
+ENV MPLCONFIGDIR=/app/.matplotlib
+RUN useradd --system --no-create-home tracker && mkdir -p "$MPLCONFIGDIR" && chown tracker "$MPLCONFIGDIR"
 USER tracker
+# The font cache is built once here, not on the first /отчёт of every pod.
+RUN /app/.venv/bin/python -c "import matplotlib.font_manager"
 CMD ["/app/.venv/bin/python", "-m", "expense_tracker"]
