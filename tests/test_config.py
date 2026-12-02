@@ -44,8 +44,6 @@ def test_defaults_to_groq(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     assert settings.llm_model == "groq:openai/gpt-oss-120b"
     assert settings.allowed_user_ids == [111, 222]
-    assert not settings.threads_enabled
-    assert not settings.channel_enabled
 
 
 def test_missing_keys_are_named_as_in_env(monkeypatch: pytest.MonkeyPatch) -> None:

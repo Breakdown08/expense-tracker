@@ -2,91 +2,58 @@
 
 import asyncio
 import logging
-import re
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
 from typing import Any, cast, override
 from zoneinfo import ZoneInfo
 
-import httpx
 from aiogram import BaseMiddleware, Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
-from aiogram.types import (
-    BotCommand,
-    CallbackQuery,
-    Chat,
-    ForceReply,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-    TelegramObject,
-)
+from aiogram.types import BotCommand, BufferedInputFile, Chat, Message, TelegramObject
 from aiogram.utils.chat_action import ChatActionSender
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
-from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from langgraph.types import Command as Resume
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from expense_tracker.agent import Agent, Context, build_agent, remember, reply
 from expense_tracker.config import Settings
 from expense_tracker.db import make_engine, make_sessions
-from expense_tracker.platforms import publishers
-from expense_tracker.post import Action, Answer, PostContext, PostGraph, Publisher, build_post_graph, pause
+from expense_tracker.monthly import (
+    ReportContext,
+    ReportGraph,
+    ReportState,
+    build_report_graph,
+    full_caption,
+    month_report,
+)
 from expense_tracker.rates import BankOfRussia, RateSource
 from expense_tracker.reports import Report, report, week_start
 
 log: logging.Logger = logging.getLogger(__name__)
 
 TELEGRAM_LIMIT: int = 4096  # characters in one message; Telegram rejects longer ones
+CAPTION_LIMIT: int = 1024  # characters under a photo
 
 GREETING: str = """Пиши траты как в тетрадку: «фо 60к», «grab 45k, кофе вчера 35к».
 Поправить: «нет, было 50». Спросить своими словами: «сколько в среду?».
 /сегодня, /вчера, /неделя — сводка с итогом в донгах и рублях.
-/отчёт — пост о последних 30 днях: сначала покажу черновик, без твоей кнопки ничего не выйдет."""
+/отчёт — диаграмма трат за прошлый месяц с итогом в донгах и рублях."""
 
 # Telegram's command menu takes Latin names only, so each command has one for the menu.
 MENU: list[BotCommand] = [
     BotCommand(command="today", description="Траты за сегодня"),
     BotCommand(command="yesterday", description="Траты за вчера"),
     BotCommand(command="week", description="Траты с понедельника"),
-    BotCommand(command="report", description="Отчёт за месяц и пост"),
+    BotCommand(command="report", description="Диаграмма за прошлый месяц"),
 ]
 
 FAILED: str = "Модель не ответила. Попробуй позже; что успело записаться — спроси «что записано сегодня»."
 
-
-NOTHING_TO_POST: str = "За 30 дней нет трат в VND: писать пост не о чем."
-ASK_COMMENT: str = "Что поправить в посте?"
-POST_MARK: re.Pattern[str] = re.compile(r"\[(post:\S+)\]")
-
-
-def post_config(post: str) -> RunnableConfig:
-    return {"configurable": {"thread_id": post}}
-
-
-def buttons(post: str, *choices: tuple[str, Action]) -> InlineKeyboardMarkup:
-    """The flow's id travels in the button: a post waiting since yesterday still finds its thread."""
-    row: list[InlineKeyboardButton] = [
-        InlineKeyboardButton(text=label, callback_data=f"{action}|{post}") for label, action in choices
-    ]
-    return InlineKeyboardMarkup(inline_keyboard=[row])
-
-
-def finished(state: dict[str, Any], platforms: list[Publisher]) -> str:
-    """The closing line once the flow has ended; the draft above it stays in the chat."""
-    if state.get("action") == "cancel":
-        return "Отменил."
-    if not state.get("figures"):
-        return NOTHING_TO_POST
-    if not platforms:
-        return "Площадки не настроены: скопируй текст выше и опубликуй сам."
-    done: dict[str, str] = state.get("published", {})
-    lines: list[str] = [f"{name}: {where}" for name, where in done.items()] or ["Ничего не вышло."]
-    failed: dict[str, str] = state.get("failed", {})
-    return "\n".join([*lines, *(f"{name}: не вышло, {why}" for name, why in failed.items())])
+NOTHING_LAST_MONTH: str = "За прошлый месяц трат нет: диаграмму рисовать не из чего."
+NO_REPORT: str = "Отчёт не собрался: нет курса ЦБ или база не ответила. Попробуй позже."
+NO_CAPTION: str = "Подпись не вышла: модель не ответила. Диаграмма выше — вся правда."
 
 
 def signed(message: Message) -> str:
@@ -147,9 +114,8 @@ def build_dispatcher(
     agent: Agent,
     sessions: async_sessionmaker[AsyncSession],
     rates: RateSource,
-    post_graph: PostGraph,
+    report_graph: ReportGraph,
     model: BaseChatModel,
-    platforms: list[Publisher],
 ) -> Dispatcher:
     dp: Dispatcher = Dispatcher()
     dp.update.outer_middleware(InTurn())  # after aiogram's own, which sets event_chat
@@ -158,39 +124,33 @@ def build_dispatcher(
     dp.callback_query.filter(F.from_user.id.in_(settings.allowed_user_ids))
     zone: ZoneInfo = ZoneInfo(settings.timezone)
 
-    def post_context() -> PostContext:
-        return PostContext(
-            sessions=sessions, model=model, publishers=platforms, today=datetime.now(zone).date()
+    async def send_month(message: Message) -> None:
+        """The chart of last month, with the model's lines under it when they fit and came at all."""
+        context: ReportContext = ReportContext(
+            sessions=sessions,
+            rates=rates,
+            today=datetime.now(zone).date(),
+            place=settings.report_place,
+            model=model,
         )
-
-    async def advance(message: Message, post: str, step: object) -> None:
-        """Run the flow up to its next pause and show that pause, or how it ended."""
-        config: RunnableConfig = post_config(post)
         try:
-            async with ChatActionSender.typing(message.chat.id, cast(Bot, message.bot)):
-                await post_graph.ainvoke(cast(Any, step), config, context=post_context())
+            async with ChatActionSender.upload_photo(message.chat.id, cast(Bot, message.bot)):
+                result: ReportState = await month_report(report_graph, context)
         except Exception:
-            log.exception("post flow failed")
-            await message.answer("Сценарий поста сорвался. Запусти /отчёт заново.")
+            log.exception("monthly report failed")
+            await message.answer(NO_REPORT)
             return
-        waiting: dict[str, Any] | None = await pause(post_graph, config)
-        if waiting is None:
-            state: dict[str, Any] = (await post_graph.aget_state(config)).values
-            await message.answer(finished(state, platforms))
-        elif waiting["step"] == "review":
-            draft: str = waiting["draft"]
-            await message.answer(
-                f"{draft}\n\n({len(draft)} знаков)",
-                reply_markup=buttons(
-                    post, ("Опубликовать", "publish"), ("Править", "edit"), ("Отмена", "cancel")
-                ),
-            )
-        else:
-            failed: str = "\n".join(f"{name}: {why}" for name, why in waiting["failed"].items())
-            await message.answer(
-                f"Не вышло:\n{failed}",
-                reply_markup=buttons(post, ("Повторить", "retry"), ("Хватит", "stop")),
-            )
+        if not result["figures"]:
+            await message.answer(NOTHING_LAST_MONTH)
+            return
+        caption: str = full_caption(result, NO_CAPTION)
+        fits: bool = len(caption) <= CAPTION_LIMIT
+        photo: BufferedInputFile = BufferedInputFile(result["chart"], filename="month.png")
+        await message.answer_photo(photo, caption=caption if fits else None)
+        if not fits:
+            part: str
+            for part in chunks(caption):
+                await message.answer(part)
 
     async def send_report(message: Message, start: date, end: date, today: date) -> None:
         result: Report = await report(sessions, rates, today, start, end)
@@ -217,34 +177,8 @@ def build_dispatcher(
         await send_report(message, week_start(today), today, today)
 
     @dp.message(Command("отчёт", "отчет", "report", ignore_case=True))
-    async def on_post(message: Message) -> None:
-        post: str = f"post:{message.chat.id}:{message.message_id}"
-        await advance(message, post, {})
-
-    @dp.callback_query(F.data.regexp(r"^(publish|edit|cancel|retry|stop)\|post:"))
-    async def on_post_button(query: CallbackQuery) -> None:
-        assert query.data is not None and isinstance(query.message, Message)
-        action: str
-        post: str
-        action, post = query.data.split("|", 1)
-        await query.answer()
-        await query.message.edit_reply_markup(reply_markup=None)  # one press, one decision
-        if await pause(post_graph, post_config(post)) is None:
-            await query.message.answer("Этот пост уже закрыт.")
-        elif action == "edit":
-            await query.message.answer(f"{ASK_COMMENT} [{post}]", reply_markup=ForceReply())
-        else:
-            await advance(query.message, post, Resume(resume=Answer(action=cast(Action, action))))
-
-    @dp.message(F.text, F.reply_to_message.text.contains(ASK_COMMENT))
-    async def on_post_comment(message: Message) -> None:
-        assert message.reply_to_message is not None and message.reply_to_message.text is not None
-        mark: re.Match[str] | None = POST_MARK.search(message.reply_to_message.text)
-        if mark is None or await pause(post_graph, post_config(mark[1])) is None:
-            await message.answer("Этот пост уже закрыт.")
-            return
-        answer: Answer = Answer(action="edit", comment=message.text or "")
-        await advance(message, mark[1], Resume(resume=answer))
+    async def on_month(message: Message) -> None:
+        await send_month(message)
 
     @dp.message(CommandStart())
     async def on_start(message: Message) -> None:
@@ -288,20 +222,10 @@ async def run(settings: Settings) -> None:
         log.info("model %s", settings.llm_model)
         bot: Bot = Bot(settings.telegram_bot_token.get_secret_value())
         await bot.set_my_commands(MENU)
-        client: httpx.AsyncClient
-        async with httpx.AsyncClient(timeout=30) as client:
-            platforms: list[Publisher] = publishers(settings, bot, client)
-            log.info("post platforms: %s", [p.name for p in platforms])
-            dispatcher: Dispatcher = build_dispatcher(
-                settings,
-                agent,
-                make_sessions(engine),
-                BankOfRussia(),
-                build_post_graph(saver),
-                model,
-                platforms,
-            )
-            try:
-                await dispatcher.start_polling(bot)
-            finally:
-                await engine.dispose()
+        dispatcher: Dispatcher = build_dispatcher(
+            settings, agent, make_sessions(engine), BankOfRussia(), build_report_graph(), model
+        )
+        try:
+            await dispatcher.start_polling(bot)
+        finally:
+            await engine.dispose()

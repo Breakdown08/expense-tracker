@@ -2,12 +2,10 @@
 
 A family expense tracker in Telegram. Write to the bot the way you would jot it down in a notebook —
 «фо 60к», «нет, было 50» — and an LLM agent records, corrects and summarises expenses. On `/отчёт` it
-drafts a post about how the family's month went and publishes it to Threads and a Telegram channel
-after your approval.
+sends a pie chart of last month's spending, in dong and roubles, with a few lines about it.
 
-> **Status:** in daily use since November 2026 for recording and summaries. The posting flow works
-> up to the draft on a real model and is tested against recorded platforms; publishing to Threads
-> and to a channel has not been run live yet.
+> **Status:** in daily use since November 2026 for recording and summaries. The monthly chart was
+> run on the real November book and a real model on 2026-12-02.
 
 ## Design
 
@@ -27,11 +25,12 @@ after your approval.
   61-case eval of the time, 5 400 → 2 900 input tokens a case, same score (the set has grown since;
   current figures are in [Measured](#measured)). Comparing periods still goes back to the
   model. It is a `before_model` hook, not `return_direct`, which would send a tool error to the chat.
-- **Posting flow** — its own LangGraph `StateGraph` (`post.py`), since a run of four calls could not
-  do this: figures for the last 30 days (SQL: amounts in dong, shares, changes) → draft (LLM) → pause for
-  approval, for hours and across restarts → edit loop → one platform per step, so a failure or a
-  crash never posts twice → retry only what failed. Without platform keys the bot leaves the text to
-  copy by hand.
+- **Monthly chart** — a LangGraph subgraph of plain code (`chart.py`): last calendar month's totals
+  next to the month before (SQL) → every currency into dong and roubles at the Bank of Russia's
+  latest rate → a 1080×1350 donut with a table of amounts (matplotlib; seven slices, the tail folded
+  into «Остальное»). The report graph (`monthly.py`) runs it as a node and then makes its one model
+  call: a caption written from figures the code already counted. If the model fails, the chart
+  still goes out; without the Bank's rate the bot says so instead of drawing half a chart.
 - **PostgreSQL** for expenses and LangGraph checkpoints alike.
 
 ## Measured

@@ -143,9 +143,15 @@ SUMMARY: TextClause = text("""
 """)
 
 
-async def summary(session: AsyncSession, period: Period) -> list[CategoryTotal]:
-    """Totals per category and currency, next to the previous period of the same length."""
-    previous: Period = period.previous()
+async def summary(
+    session: AsyncSession, period: Period, previous: Period | None = None
+) -> list[CategoryTotal]:
+    """Totals per category and currency, next to the previous period: by default the same number of
+    days right before; a calendar month passes the month before, which can be a day shorter or longer.
+    `previous` must end where `period` starts."""
+    previous = previous or period.previous()
+    if previous.end != period.start:
+        raise ValueError(f"previous period {previous.start} .. {previous.end} does not end at {period.start}")
     rows: list[Row[tuple[str, str, Decimal, int, Decimal]]] = list(
         (
             await session.execute(

@@ -10,12 +10,9 @@ from zoneinfo import ZoneInfo
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
-from aiogram.methods import SendMessage, TelegramMethod
+from aiogram.methods import SendMessage, SendPhoto, TelegramMethod
 from aiogram.types import (
-    CallbackQuery,
     Chat,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
     Message,
     PhotoSize,
     Update,
@@ -31,20 +28,23 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from expense_tracker.agent import Agent, build_agent, thread
 from expense_tracker.bot import (
-    ASK_COMMENT,
+    CAPTION_LIMIT,
     FAILED,
     GREETING,
-    NOTHING_TO_POST,
+    NO_CAPTION,
+    NO_REPORT,
+    NOTHING_LAST_MONTH,
     TELEGRAM_LIMIT,
     build_dispatcher,
     chunks,
 )
+from expense_tracker.chart import last_month
 from expense_tracker.config import Settings
 from expense_tracker.expenses import Category, NewExpense, add_expenses
-from expense_tracker.post import Publisher, build_post_graph
+from expense_tracker.monthly import build_report_graph
+from expense_tracker.rates import RateSource
 from tests.conftest import FixedRates, requires_db
 from tests.scripted import Script, ScriptedModel, scripted
-from tests.test_post import Recording
 
 ME: int = 111
 WIFE: int = 222
@@ -54,7 +54,7 @@ NAMES: dict[int, str] = {ME: "Кирилл", WIFE: "Жена", STRANGER: "Чуж
 
 
 class Recorder(BaseSession):
-    """Keeps every request; sendMessage gets a message back, the rest `True`."""
+    """Keeps every request; sendMessage and sendPhoto get a message back, the rest `True`."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -70,6 +70,11 @@ class Recorder(BaseSession):
         if isinstance(method, SendMessage):
             chat: Chat = Chat(id=int(method.chat_id), type="private")
             return Message(message_id=len(self.requests), date=datetime.now(UTC), chat=chat, text=method.text)
+        if isinstance(method, SendPhoto):
+            chat = Chat(id=int(method.chat_id), type="private")
+            return Message(
+                message_id=len(self.requests), date=datetime.now(UTC), chat=chat, caption=method.caption
+            )
         return True
 
     @override
@@ -85,6 +90,9 @@ class Recorder(BaseSession):
 
     def sent(self) -> list[str]:
         return [str(m.text) for m in self.requests if isinstance(m, SendMessage)]
+
+    def photos(self) -> list[SendPhoto]:
+        return [m for m in self.requests if isinstance(m, SendPhoto)]
 
 
 class SlowModel(ScriptedModel):
@@ -132,14 +140,19 @@ def local_day() -> date:
     return datetime.now(ZoneInfo(settings().timezone)).date()
 
 
-async def spend(sessions: async_sessionmaker[AsyncSession]) -> None:
-    """Something for this month's report: the flow's date is the real one here."""
+async def spend(sessions: async_sessionmaker[AsyncSession], day: date | None = None) -> None:
+    """60 000 ₫ of groceries, today by default: the bot's date is the real one here."""
     session: AsyncSession
     async with sessions() as session:
         item: NewExpense = NewExpense(
-            amount=Decimal(60000), category=Category.GROCERIES, spent_on=local_day()
+            amount=Decimal(60000), category=Category.GROCERIES, spent_on=day or local_day()
         )
         await add_expenses(session, ME, [item])
+
+
+async def spend_last_month(sessions: async_sessionmaker[AsyncSession]) -> None:
+    """Something for /отчёт, which is about last month."""
+    await spend(sessions, last_month(local_day()).start)
 
 
 def today(chat_id: int) -> str:
@@ -155,7 +168,7 @@ class Telegram:
         agent: Agent,
         sessions: async_sessionmaker[AsyncSession] | None = None,
         model: BaseChatModel | None = None,
-        platforms: list[Publisher] | None = None,
+        rates: RateSource | None = None,
     ) -> None:
         self.session: Recorder = Recorder()
         self.bot: Bot = Bot("42:TEST", session=self.session)
@@ -163,10 +176,9 @@ class Telegram:
             settings(),
             agent,
             sessions or async_sessionmaker(),  # no tool runs in most tests: never opened
-            FixedRates(),
-            build_post_graph(InMemorySaver()),
+            rates or FixedRates(),
+            build_report_graph(),
             model or scripted(),
-            platforms or [],
         )
         self.update_id: int = 0
 
@@ -183,45 +195,6 @@ class Telegram:
             photo=[PhotoSize(file_id="f", file_unique_id="u", width=1, height=1)] if photo else None,
         )
         await self.dp.feed_update(self.bot, Update(update_id=self.update_id, message=message))
-
-    async def reply(self, user: int, to: str, text: str) -> None:
-        """Answer the bot's message, as ForceReply makes a person do."""
-        self.update_id += 1
-        chat: Chat = Chat(id=user, type="private")
-        now: datetime = datetime.now(UTC)
-        message: Message = Message(
-            message_id=self.update_id,
-            date=now,
-            chat=chat,
-            from_user=User(id=user, is_bot=False, first_name=NAMES[user]),
-            text=text,
-            reply_to_message=Message(message_id=1, date=now, chat=chat, text=to),
-        )
-        await self.dp.feed_update(self.bot, Update(update_id=self.update_id, message=message))
-
-    async def press(self, user: int, data: str) -> None:
-        self.update_id += 1
-        chat: Chat = Chat(id=user, type="private")
-        query: CallbackQuery = CallbackQuery(
-            id=str(self.update_id),
-            from_user=User(id=user, is_bot=False, first_name=NAMES[user]),
-            chat_instance="c",
-            data=data,
-            message=Message(message_id=1, date=datetime.now(UTC), chat=chat, text="…"),
-        )
-        await self.dp.feed_update(self.bot, Update(update_id=self.update_id, callback_query=query))
-
-    def button(self, label: str) -> str:
-        """The data of the latest button with this label."""
-        method: SendMessage
-        for method in reversed([m for m in self.session.requests if isinstance(m, SendMessage)]):
-            markup: object = method.reply_markup
-            if isinstance(markup, InlineKeyboardMarkup):
-                button: InlineKeyboardButton
-                for button in markup.inline_keyboard[0]:
-                    if button.text == label:
-                        return str(button.callback_data)
-        raise AssertionError(f"no button {label}")
 
 
 async def test_stranger_gets_nothing() -> None:
@@ -287,67 +260,53 @@ async def test_group_is_one_thread_with_authors() -> None:
 
 
 @requires_db
-async def test_post_from_command_to_channel(sessions: async_sessionmaker[AsyncSession]) -> None:
-    await spend(sessions)
-    channel: Recording = Recording("Telegram")
-    model: ScriptedModel = scripted(AIMessage("Первый."), AIMessage("Второй."))
-    telegram: Telegram = Telegram(build_agent(scripted()), sessions, model, [channel])
+async def test_report_is_the_chart_with_the_caption_under_it(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    await spend_last_month(sessions)
+    telegram: Telegram = Telegram(
+        build_agent(scripted()), sessions, scripted(AIMessage("Ноябрь вышел дорогим."))
+    )
     await telegram.send(ME, "/отчёт")
-    assert telegram.session.sent() == ["Первый.\n\n(7 знаков)"]
-    await telegram.press(ME, telegram.button("Править"))
-    prompt: str = telegram.session.sent()[-1]
-    assert prompt.startswith(ASK_COMMENT)
-    await telegram.reply(ME, prompt, "короче")
-    assert telegram.session.sent()[-1] == "Второй.\n\n(7 знаков)"
-    assert channel.posts == []
-    published: str = telegram.button("Опубликовать")
-    await telegram.press(ME, published)
-    assert channel.posts == ["Второй."]
-    assert telegram.session.sent()[-1] == "Telegram: Telegram ok"
-    await telegram.press(WIFE, published)  # an old button does not post again
-    assert channel.posts == ["Второй."]
-    assert telegram.session.sent()[-1] == "Этот пост уже закрыт."
+    photo: SendPhoto = telegram.session.photos()[0]
+    assert photo.caption == "Ноябрь вышел дорогим."
+    assert telegram.session.sent() == []
 
 
 @requires_db
-async def test_post_failure_offers_a_retry(sessions: async_sessionmaker[AsyncSession]) -> None:
-    await spend(sessions)
-    channel: Recording = Recording("Telegram", broken=True)
-    telegram: Telegram = Telegram(build_agent(scripted()), sessions, scripted(AIMessage("Пост.")), [channel])
-    await telegram.send(ME, "/отчёт")
-    await telegram.press(ME, telegram.button("Опубликовать"))
-    assert telegram.session.sent()[-1] == "Не вышло:\nTelegram: down"
-    channel.broken = False
-    await telegram.press(ME, telegram.button("Повторить"))
-    assert channel.posts == ["Пост."]
+async def test_a_long_caption_follows_the_chart(sessions: async_sessionmaker[AsyncSession]) -> None:
+    await spend_last_month(sessions)
+    long: str = "я" * (CAPTION_LIMIT + 1)
+    telegram: Telegram = Telegram(build_agent(scripted()), sessions, scripted(AIMessage(long)))
+    await telegram.send(ME, "/report")
+    assert [p.caption for p in telegram.session.photos()] == [None]
+    assert telegram.session.sent() == [long]
 
 
 @requires_db
-async def test_post_without_platforms_is_left_to_copy(sessions: async_sessionmaker[AsyncSession]) -> None:
-    await spend(sessions)
-    telegram: Telegram = Telegram(build_agent(scripted()), sessions, scripted(AIMessage("Пост.")))
+async def test_the_chart_goes_out_when_the_model_is_silent(
+    sessions: async_sessionmaker[AsyncSession],
+) -> None:
+    await spend_last_month(sessions)
+    telegram: Telegram = Telegram(build_agent(scripted()), sessions, scripted(ConnectionError("down")))
     await telegram.send(ME, "/отчёт")
-    await telegram.press(ME, telegram.button("Опубликовать"))
-    assert telegram.session.sent()[-1].startswith("Площадки не настроены")
+    assert [p.caption for p in telegram.session.photos()] == [NO_CAPTION]
 
 
 @requires_db
-async def test_post_cancelled_and_stranger_cannot_press(sessions: async_sessionmaker[AsyncSession]) -> None:
-    await spend(sessions)
-    channel: Recording = Recording("Telegram")
-    telegram: Telegram = Telegram(build_agent(scripted()), sessions, scripted(AIMessage("Пост.")), [channel])
-    await telegram.send(ME, "/отчёт")
-    await telegram.press(STRANGER, telegram.button("Опубликовать"))
-    assert channel.posts == []
-    await telegram.press(ME, telegram.button("Отмена"))
-    assert telegram.session.sent()[-1] == "Отменил."
-
-
-@requires_db
-async def test_post_with_nothing_spent(sessions: async_sessionmaker[AsyncSession]) -> None:
+async def test_report_with_nothing_spent_last_month(sessions: async_sessionmaker[AsyncSession]) -> None:
     telegram: Telegram = Telegram(build_agent(scripted()), sessions)
     await telegram.send(ME, "/отчёт")
-    assert telegram.session.sent() == [NOTHING_TO_POST]
+    assert telegram.session.sent() == [NOTHING_LAST_MONTH]
+    assert telegram.session.photos() == []
+
+
+@requires_db
+async def test_report_without_the_bank_says_so(sessions: async_sessionmaker[AsyncSession]) -> None:
+    await spend_last_month(sessions)
+    telegram: Telegram = Telegram(build_agent(scripted()), sessions, rates=FixedRates(None))
+    await telegram.send(ME, "/отчёт")
+    assert telegram.session.sent() == [NO_REPORT]
 
 
 @pytest.mark.parametrize(
